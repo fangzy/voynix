@@ -58,19 +58,21 @@ Internet       Internet       Internet       Internet
 Client (mihomo/Clash)
     │
     │ VLESS + WebSocket + TLS (fcapp.run:443 WSS, Bearer 鉴权)
-    ├────────────────────┬────────────────────┬────────────────────┬──────────────────── ...
-    ↓                    ↓                    ↓                    ↓
-Shanghai FC          Shenzhen FC          Beijing FC           Hangzhou FC
-    │                    │                    │                    │
-    ↓                    ↓                    ↓                    ↓
-HK FC                SG FC                Tokyo FC             HK FC
-    │                    │                    │                    │
-    ↓                    ↓                    ↓                    ↓
-Internet             Internet             Internet             Internet
+    ├──────────────────────┬──────────────────────┬──────────────────────┐
+    ↓                      ↓                      ↓                      ↓
+Shanghai FC            Shenzhen FC            Hangzhou FC            Shanghai FC
+voynix-xray-shanghai   voynix-xray-shenzhen   voynix-xray-hangzhou   voynix-xray-sh-tokyo
+    │                      │                      │                      │
+    ↓                      ↓                      ↓                      ↓
+HK FC                  SG FC                  Tokyo FC               Tokyo FC
+    │                      │                      │                      │
+    ↓                      ↓                      ↓                      ↓
+Internet               Internet               Internet               Internet
 ```
 
 - 入口 outbound 为 VLESS+WS+TLS 链到出口(同一镜像,出口节点零改动)
 - 每个 RELAY_ENTRIES 条目自动生成一个中继节点(Voynix-入口-出口)进 `Voynix-Relay`;`Voynix-Scene` 在各场景组间切换(`SCENE_NODES` 定义,url-test 自动选优),也可直接选中继;下载域名走 `Proxy-Download`
+- **一个 FC 函数只有一个固定出口**(`RELAY_EXIT_HOST`):同地域多条路由必须各自独立函数(如 sh→hk 用 `voynix-shanghai`,sh→tokyo 用 `voynix-sh-tokyo`),映射表见 `fc/s.yaml` 的 `vars.relay_routes`
 
 ### 本地 Docker 部署(开发调试)
 
@@ -110,7 +112,7 @@ Internet             Internet             Internet             Internet
 - ✅ **运行时配置**: envsubst 模板替换，改配置只需重启容器
 - ✅ **私有 IP 过滤**: 路由规则屏蔽 geoip:private
 - ✅ **FC 多地域**: 6 个海外 + 6 个国内地域节点
-- ✅ **中转模式**: 同一镜像支持入口中转,`RELAY_ENTRIES` 一条配置即一个入口(出口域名与镜像 digest 自动查询,无需手动维护)
+- ✅ **中转模式**: 同一镜像支持入口中转,`RELAY_ENTRIES` 每条路由对应一个承载函数(出口域名与镜像 digest 自动查询,无需手动维护);同地域多出口用独立函数(如 `sh-tokyo`)与既有路由互不影响
 - ✅ **场景切换**: 各场景组(`SCENE_NODES`)url-test 按延迟自动选优,`Voynix-Scene` 一键切换场景或直接选中继链路
 
 ## 目录结构
@@ -166,7 +168,7 @@ voynix/
 | Variable | 必需 | 说明 |
 |----------|------|------|
 | `FC_NODES` | 是 | 逗号分隔节点键,如 `sg,hk,tokyo`;未设置/为空 → workflow 显式报错 |
-| `RELAY_ENTRIES` | 含中转入口时必需 | 中转入口配置,格式 `入口短码>出口短码`,分号分隔多条(如 `sh>hk;sz>sg`;入口短码如 sh=shanghai,出口 fcapp.run 域名部署时自动查询) |
+| `RELAY_ENTRIES` | 含中转入口时必需 | 中转路由,格式 `入口短码>出口短码`,分号分隔多条(如 `sh>hk;sz>sg;hz>tokyo;sh>tokyo`;入口短码如 sh=shanghai、hz=hangzhou,出口 fcapp.run 域名部署时自动查询);每条路由的承载函数由 `fc/s.yaml` 的 `vars.relay_routes` 决定 |
 | `RELAY_EXIT_PORT` | 否 | 默认 `443` |
 | `RELAY_EXIT_TLS` | 否 | 默认 `true` |
 
@@ -187,7 +189,9 @@ FC_NODES = sg,hk,tokyo
 
 海外:`sg`(新加坡)/`hk`(香港)/`tokyo`(东京)/`frankfurt`(法兰克福)/`va`(弗吉尼亚)/`sv`(硅谷)
 
-国内:`hangzhou`(杭州)/`shanghai`(上海)/`beijing`(北京)/`zhangjiakou`(张家口)/`huhehaote`(呼和浩特)/`shenzhen`(深圳)
+国内:`hangzhou`(杭州,`hz>tokyo` 中转入口)/`shanghai`(上海,`sh>hk` 中转入口)/`beijing`(北京)/`zhangjiakou`(张家口)/`huhehaote`(呼和浩特)/`shenzhen`(深圳,`sz>sg` 中转入口)
+
+同地域额外中转路由使用独立函数键(不占地域键):`sh-tokyo`(上海 → 东京,与 `shanghai` 的 `sh>hk` 并存,互不影响)
 
 ### 3. 推送触发部署
 
@@ -197,7 +201,7 @@ git push origin main   # 或推送 docker-image/**、fc/** 相关改动
 
 注意事项:
 - 各节点 FC 均使用 Docker Hub 公共镜像拉取(`docker.io/<user>/voynix-xray`),仓库必须设为 **Public**(镜像内不含 UUID 等机密,运行时经环境变量注入)
-- **CN 地域(如 shanghai/shenzhen)FC 无法直连 docker.io**(报 "registry is not reachable"):中转入口节点镜像走公共加速站(`RELAY_IMAGE_MIRROR` 可换,默认 docker.1panel.live),digest 由 deploy-fc.sh 部署时自动查询 Docker Hub(FC 仅在函数创建/更新时拉取镜像,日常冷启动用内部缓存,不依赖镜像站可用性)
+- **CN 地域(如 shanghai/shenzhen)FC 无法直连 docker.io**(报 "registry is not reachable"):中转入口节点镜像走公共加速站(`RELAY_IMAGE_MIRROR` 可换,默认 docker.xuanyuan.me;1panel 已不再提供 manifest),digest 由 deploy-fc.sh 部署时自动查询 Docker Hub(FC 仅在函数创建/更新时拉取镜像,日常冷启动用内部缓存,不依赖镜像站可用性);新函数首次创建可能因镜像站可达性报一次错,重试即可
 - 国内地域节点已定义于 `fc/s.yaml`,但**代理服务部署国内节点有合规风险,请自行评估**;部分国内地域需向阿里云单独申请开通
 
 ## 客户端配置生成(gen-client-config.sh)
@@ -223,9 +227,12 @@ git push origin main   # 或推送 docker-image/**、fc/** 相关改动
 # 也支持 FC_NODES 环境变量或 .env.deploy 中的 FC_NODES(与 CI/部署语义一致,逗号分隔;设置为空/纯空白 → 显式报错)
 FC_NODES=sg,hk,tokyo ./scripts/gen-client-config.sh
 
-# 附加中继节点(可选,与部署共用 RELAY_ENTRIES 配置;入口节点须以中转模式部署)
-# .env 配置 RELAY_ENTRIES="sh>hk" 后正常生成即可,自动生成 Voynix-sh-hk 等中继节点
+# 附加中继节点(可选,与部署共用 RELAY_ENTRIES 配置;承载函数须以中转模式部署)
+# .env 配置 RELAY_ENTRIES="sh>hk;sz>sg;hz>tokyo;sh>tokyo" 后正常生成即可,
+# 自动生成 Voynix-sh-hk / Voynix-sz-sg / Voynix-hz-tokyo / Voynix-sh-tokyo 等中继节点
 # (进 Voynix-Relay,可在 Voynix-Scene 中直接选中继链路)
+# 海外 FC API 不可达(本地 fake-ip/TLS 拦截)时可加 NODE_HOSTS 显式指定域名:
+#   NODE_HOSTS="sg=<host>;hk=<host>;tokyo=<host>" ./scripts/gen-client-config.sh
 ```
 
 节点选择优先级:**命令行参数 > `FC_NODES` 环境变量 > 全部节点**。`FC_NODES` 未设置时生成全部已部署节点,设置后只生成其中列出的节点(与 CI 部署共用同一套节点键)。
@@ -239,7 +246,7 @@ FC_NODES=sg,hk,tokyo ./scripts/gen-client-config.sh
 | 节点 | 每个已部署 FC 节点一个 VLESS 代理 (fcapp.run:443 WSS) |
 | 场景组 | 每个场景(`SCENE_NODES`,如 company/home)一个 url-test 组,每 15 分钟测速(`https://github.com/manifest.json`)自动选优 |
 | `Voynix-Scene` | 手动切换:选择某场景组,或直接选中继链路 |
-| `Voynix-Relay` | 中继节点手动选择;每个 `RELAY_ENTRIES` 条目一个(如 `sh>hk` → `Voynix-sh-hk`,连接参数=入口节点) |
+| `Voynix-Relay` | 中继节点手动选择;每个 `RELAY_ENTRIES` 路由一个(如 `sh>hk` → `Voynix-sh-hk`,连接参数=入口节点);同地域不同出口是不同节点(如 `Voynix-sh-hk` 与 `Voynix-sh-tokyo` 并存) |
 | `Proxy-Download` | 外网下载域名专用(默认走中继链路,可切回场景) |
 
 > FC 节点端口必须是 **443**(WSS;FC 网关终止 TLS)。
@@ -286,9 +293,17 @@ cp .env.deploy.example .env.deploy               # 填入 Docker Hub / 阿里云
 ./scripts/deploy-fc.sh deploy sg                  # 跳过构建,仅部署新加坡
 ./scripts/deploy-fc.sh deploy tokyo               # 仅部署东京
 FC_NODES=sg,hk,tokyo ./scripts/deploy-fc.sh       # 按 FC_NODES 批量部署(逗号分隔,与 CI 语义一致)
+./scripts/deploy-fc.sh deploy hangzhou            # 仅部署中转承载函数 hangzhou(hz>tokyo)
+./scripts/deploy-fc.sh deploy sh-tokyo            # 仅部署独立中转函数 sh-tokyo(需 RELAY_ENTRIES 含 sh>tokyo)
+
+# 海外 FC API 不可达(本地 fake-ip/TLS 拦截)时,可显式指定出口域名,免查 GetTrigger:
+RELAY_EXIT_HOSTS="tokyo=<exit-host>" ./scripts/deploy-fc.sh deploy hangzhou
 ```
 
 节点选择优先级:**命令行参数 > `FC_NODES`(来自 `.env.deploy` 或环境变量) > 全部节点**。
+
+> 中转承载函数(shanghai/shenzhen/hangzhou/sh-tokyo)必须由 `RELAY_ENTRIES` 声明路由后部署;
+> 未声明会被脚本拦截(避免 `direct.invalid` 占位导致 relay 指向无效出口)。
 
 ## 本地调试(可选)
 
@@ -390,7 +405,7 @@ docker pull <user>/voynix-xray:latest
 
 | 变量 | 必需 | 说明 |
 |------|------|------|
-| `RELAY_ENTRIES` | 含中转入口时必需 | 中转入口配置,格式 `入口短码>出口短码`,分号分隔多条;**示例:`sh>hk;sz>sg`**(shanghai→hk、shenzhen→sg);出口 fcapp.run 域名与 CN 镜像 digest 部署时自动查询,无需手填;同时驱动 `deploy-fc.sh`(部署入口节点)与 `gen-client-config.sh`(生成 `Voynix-sh-hk` 等中继节点进 `Voynix-Relay`) |
+| `RELAY_ENTRIES` | 含中转入口时必需 | 中转路由,格式 `入口短码>出口短码`,分号分隔多条;**示例:`sh>hk;sz>sg;hz>tokyo;sh>tokyo`**;每条路由的承载函数由 `fc/s.yaml` 的 `vars.relay_routes` 决定(一个函数只有一个固定出口,同地域多出口须独立函数);出口 fcapp.run 域名与 CN 镜像 digest 部署时自动查询,无需手填;同时驱动 `deploy-fc.sh`(部署承载函数)与 `gen-client-config.sh`(生成 `Voynix-sh-hk` 等中继节点进 `Voynix-Relay`) |
 | `SCENE_NODES` | 否 | 客户端场景组,格式 `场景名=节点1,节点2`,分号分隔多组;**示例:`company=sg,tokyo;home=hk,tokyo`**;`gen-client-config.sh` 为每组生成一个 url-test 组(`Voynix-Company`/`Voynix-Home`,15 分钟测速自动选优),`Voynix-Scene` 一键切换 |
 
 两变量均写于 `.env.deploy`(与部署共用 `RELAY_ENTRIES` 单字段);GitHub Actions 侧仅 `RELAY_ENTRIES` 在 Variables 页签配置(`SCENE_NODES` 只作用于客户端配置生成,CI 不使用)。

@@ -74,6 +74,21 @@ resolve_node_key() {
     *)  echo "$1" ;;
   esac
 }
+# 中转路由 → 承载函数资源键(fc/s.yaml vars.relay_routes;与 deploy-fc.sh 同一张表)
+resolve_relay_func() {
+  python3 -c "
+import yaml, sys
+d = yaml.safe_load(open('$S_YAML'))
+print(((d.get('vars') or {}).get('relay_routes') or {}).get(sys.argv[1], ''))
+" "$1" 2>/dev/null
+}
+# 全部中转承载函数键:这些函数只作为中转入口(出口固定),不生成直连节点,避免与中继节点同名/重复
+ALL_RELAY_FUNCS=$(python3 -c "
+import yaml
+d = yaml.safe_load(open('$S_YAML'))
+vals = list(((d.get('vars') or {}).get('relay_routes') or {}).values())
+print(' '.join(dict.fromkeys(vals)))
+" 2>/dev/null)
 
 # ---------- 确定要生成的节点 ----------
 # 优先级:命令行参数 > FC_NODES 环境变量 > 全部节点(s.yaml)
@@ -98,26 +113,33 @@ print(' '.join(k.replace('voynix-','') for k in d['resources']))
 ")
 fi
 
-# 中继入口自动并入生成范围(与部署语义一致:FC_NODES/默认 ∪ RELAY_ENTRIES 入口;
-# 否则入口不在 FC_NODES 时会整条路由跳过——如 sz>sg 而 FC_NODES 无 shenzhen 时只有 sh-hk)
+# 中继入口自动并入生成范围(与部署语义一致:FC_NODES/默认 ∪ RELAY_ENTRIES 承载函数;
+# 承载函数可能不在 FC_NODES,如 sh>hk 的 voynix-shanghai、sh>tokyo 的 voynix-sh-tokyo)
 # 显式命令行参数时保持精确,不自动并入(与 deploy-fc.sh 单节点 TARGET 语义一致)
 if [ $# -eq 0 ] && [ -n "${RELAY_ENTRIES:-}" ]; then
   for route in $(echo "$RELAY_ENTRIES" | tr ';' ' '); do
     chain="${route#*=}"   # 兼容旧格式 name=入口>出口
     entry_key=$(resolve_node_key "$(echo "$chain" | cut -d'>' -f1)")
-    [ -n "$entry_key" ] || continue
+    exit_key=$(resolve_node_key "$(echo "$chain" | cut -s -d'>' -f2)")
+    func_key=$(resolve_relay_func "${entry_key}>${exit_key}")
+    if [ -z "$func_key" ]; then
+      echo "  ⚠️ 跳过中继路由 '$chain': 未在 fc/s.yaml vars.relay_routes 登记承载函数"
+      continue
+    fi
     case " $NODES " in
-      *" $entry_key "*) ;;
-      *) NODES="$NODES $entry_key"; echo "[gen-client-config] 中继入口 $entry_key 自动加入生成范围(RELAY_ENTRIES 声明)" ;;
+      *" $func_key "*) ;;
+      *) NODES="$NODES $func_key"; echo "[gen-client-config] 中继承载函数 $func_key 自动加入生成范围(RELAY_ENTRIES 声明)" ;;
     esac
   done
 fi
 
 echo "[gen-client-config] 目标节点: $NODES"
-echo "[gen-client-config] 逐个获取 FC 域名(aliyun fc GetTrigger)..."
+echo "[gen-client-config] 逐个获取 FC 域名(aliyun fc GetTrigger;NODE_HOSTS 显式覆盖优先)..."
 
 # ---------- 逐节点获取域名 ----------
 # 格式: "key|region|functionName|host"
+# NODE_HOSTS 显式覆盖(格式 key=host;key2=host2):海外 FC API 被 fake-ip/TLS 拦截或离线时用,
+# 值取自现有客户端配置/FC 控制台;未覆盖的节点仍走 GetTrigger
 NODE_LINES=""
 for key in $NODES; do
   meta=$(python3 -c "
@@ -138,7 +160,11 @@ print(f\"{d['vars'][region_var]}|{p['functionName']}\")
   # s.yaml 中 functionName 用 ${env(IMAGE_NAME)} 占位,解析为实际值
   fn=$(echo "$fn" | sed "s|\${env(IMAGE_NAME)}|${IMAGE_NAME}|g")
 
-  url="$("$ALIYUN" fc GetTrigger --region "$region" --functionName "$fn" --triggerName httpTrigger 2>/dev/null | python3 -c "
+  host=$(echo "${NODE_HOSTS:-}" | tr ';' ' ' | tr ' ' '\n' | grep "^$key=" | head -1 | cut -d= -f2-)
+  if [ -n "$host" ]; then
+    echo "  ✅ $key: $host(显式 NODE_HOSTS)"
+  else
+    url="$("$ALIYUN" fc GetTrigger --region "$region" --functionName "$fn" --triggerName httpTrigger 2>/dev/null | python3 -c "
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -147,15 +173,15 @@ try:
 except Exception:
     print('')
 ")"
-
-  if [ -z "$url" ]; then
-    echo "  ⚠️ 节点 $key($fn @ $region)未部署或无 URL,跳过"
-    continue
+    if [ -z "$url" ]; then
+      echo "  ⚠️ 节点 $key($fn @ $region)未部署或无 URL,跳过"
+      continue
+    fi
+    host=$(echo "$url" | sed 's|https://||; s|/$||')
+    echo "  ✅ $key: $host"
   fi
-  host=$(echo "$url" | sed 's|https://||; s|/$||')
   NODE_LINES="$NODE_LINES
 $key|$region|$fn|$host"
-  echo "  ✅ $key: $host"
 done
 
 NODE_LINES=$(echo "$NODE_LINES" | sed '/^$/d')
@@ -165,8 +191,19 @@ if [ -z "$NODE_LINES" ]; then
 fi
 
 # ---------- 生成 proxies ----------
-PROXIES=""
+# 中转承载函数只作为中转入口(其 outbound 固定到出口),不生成直连 proxy:
+#   否则 hangzhou/sh-tokyo 会额外产出 Voynix-Hangzhou / Voynix-Sh-tokyo 等易与中继节点混淆的条目
+DIRECT_NODE_LINES=""
 for line in $NODE_LINES; do
+  key=$(echo "$line" | cut -d'|' -f1)
+  echo " $ALL_RELAY_FUNCS " | grep -q " $key " && continue
+  DIRECT_NODE_LINES="$DIRECT_NODE_LINES
+$line"
+done
+DIRECT_NODE_LINES=$(echo "$DIRECT_NODE_LINES" | sed '/^$/d')
+
+PROXIES=""
+for line in $DIRECT_NODE_LINES; do
   key=$(echo "$line" | cut -d'|' -f1)
   host=$(echo "$line" | cut -d'|' -f4)
   # 节点名:两字母缩写(sg/hk/va/sv)全大写,多字母首字母大写
@@ -195,7 +232,7 @@ done
 # 先建立 key → 节点显示名 映射(key|Voynix-Name)
 NODE_NAME_MAP=""
 GROUP_MEMBERS=""
-for line in $NODE_LINES; do
+for line in $DIRECT_NODE_LINES; do
   key=$(echo "$line" | cut -d'|' -f1)
   name=$(echo "$key" | awk '{ if (length($0) == 2) print toupper($0); else print toupper(substr($0,1,1)) substr($0,2) }')
   NODE_NAME_MAP="$NODE_NAME_MAP
@@ -259,15 +296,22 @@ if [ -n "${RELAY_ENTRIES:-}" ]; then
       exit_token=$(echo "$chain" | cut -s -d'>' -f2)
       [ -n "$entry_token" ] && [ -n "$exit_token" ] && route_name="${entry_token}-${exit_token}"
     fi
-    entry_key=$(resolve_node_key "$(echo "$chain" | cut -d'>' -f1)")
-    exit_key=$(echo "$chain" | cut -s -d'>' -f2)
+entry_key=$(resolve_node_key "$(echo "$chain" | cut -d'>' -f1)")
+    exit_key=$(resolve_node_key "$(echo "$chain" | cut -s -d'>' -f2)")
     if [ -z "$route_name" ] || [ -z "$entry_key" ] || [ -z "$exit_key" ]; then
-      echo "  ⚠️ 跳过格式错误的中继路由 '$route'(格式: 入口短码>出口短码,如 sh>hk)"
+      echo "  ⚠️ 跳过格式错误的中继路由 '$route' (格式: 入口短码>出口短码,如 sh>hk)"
       continue
     fi
-    entry_line=$(echo "$NODE_LINES" | grep "^$entry_key|" | head -1)
+    # 承载函数由 fc/s.yaml relay_routes 决定(sh>hk→shanghai,sh>tokyo→sh-tokyo);
+    # 未登记的路由直接跳过,防止同地域多出口共用一个函数导致客户端节点实际走错出口
+    func_key=$(resolve_relay_func "${entry_key}>${exit_key}")
+    if [ -z "$func_key" ]; then
+      echo "  ⚠️ 跳过中继路由 $route_name: 未在 fc/s.yaml vars.relay_routes 登记承载函数"
+      continue
+    fi
+    entry_line=$(echo "$NODE_LINES" | grep "^$func_key|" | head -1)
     if [ -z "$entry_line" ]; then
-      echo "  ⚠️ 跳过中继路由 $route_name: 入口节点 $entry_key 未部署或不在本次生成范围"
+      echo "  ⚠️ 跳过中继路由 $route_name: 承载函数 $func_key 未部署或不在本次生成范围"
       continue
     fi
     if ! python3 -c "
@@ -298,7 +342,7 @@ sys.exit(0 if 'voynix-$exit_key' in d['resources'] else 1)
 "
     RELAY_MEMBERS="$RELAY_MEMBERS
       - ${CLIENT_PREFIX}-$route_name"
-    echo "  🔗 中继路由: ${CLIENT_PREFIX}-$route_name = $entry_key → $exit_key"
+    echo "  🔗 中继路由: ${CLIENT_PREFIX}-$route_name = $entry_key → $exit_key (函数 $func_key)"
   done
   PROXIES="$PROXIES$RELAY_PROXIES"
 fi
@@ -384,10 +428,10 @@ fi
 
 echo ""
 echo "Generated: $OUTPUT"
-echo "  节点数: $(echo "$NODE_LINES" | wc -l | tr -d ' ')$(if [ -n "$RELAY_MEMBERS" ]; then echo " + 中继 $(echo "$RELAY_MEMBERS" | grep -c '^ *- ' | tr -d ' ') 条"; fi)"
+echo "  节点数: $(echo "$DIRECT_NODE_LINES" | wc -l | tr -d ' ')$(if [ -n "$RELAY_MEMBERS" ]; then echo " + 中继 $(echo "$RELAY_MEMBERS" | grep -c '^ *- ' | tr -d ' ') 条"; fi)"
 echo "  端口:   $PORT (WSS)"
 echo "  UUID:   $UUID"
 echo "  传输:   WebSocket(path /ws)+ Bearer 鉴权"
-echo "  自动切换组: ${CLIENT_PREFIX}-Auto (url-test, 按延迟选优)"
+echo "  中继节点: ${CLIENT_PREFIX}-Relay(有 RELAY_ENTRIES 时)"
 echo ""
 echo "校验: mihomo -t -f $OUTPUT"

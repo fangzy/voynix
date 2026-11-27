@@ -155,3 +155,41 @@ gen-client-config.sh 组生成逻辑重构：去掉全量 Auto 与场景 LB 组�
 6. shanghai FC URL 前缀是 `voynix-shanghai-vyqovfqvfs`（函数名一致）；tokyo 实际前缀是 `voynix-ay-tokyo-xtmohqxugy`（URL 派生名与函数名 voynix-xray-tokyo 不完全一致，勿按函数名猜域名，以 GetTrigger urlInternet 为准）。
 7. Clash Verge Rev 的 mixed-port 由 Verge 设置覆盖（本机 7897，非模板 7890）；runtime external-controller 为空，API 走 unix socket：`curl --unix-socket /tmp/verge/verge-mihomo.sock http://localhost/proxies/<name>/delay`。更新本机配置流程：覆盖 `profiles/LmNYOQCAwXHd.yaml`（先 .bak 时间戳备份）→ osascript 重启 Clash Verge → socket API 验证。
 8. FC HTTP 触发器首次请求冷启动较慢（镜像已缓存仍需拉起实例），握手重试带间隔（实测 redeploy 后首次即 101，之前 412 是配置崩溃非冷启动）。
+
+## 中转扩容 hz>tokyo / sh>tokyo（2026-11-27）
+
+### CI 失败根因（GH Actions 45935013213）
+
+- 失败点：**新建** `voynix-xray-hangzhou` 报 `InvalidArgument: registry is not reachable`；同 run 里 shanghai/shenzhen 的**更新**成功——FC 更新已有函数不重新拉镜像，走内部缓存，只有新函数创建才真正拉取。
+- 镜像被解析成 `docker.1panel.live/fangzy0823/voynix-xray:latest`（无 digest），因为 CI 的 `need_image` 判断写成 `echo "$relay_map" | grep -q "^$n|"`，而 relay_map 是**空格分隔**的 ` ek|url`，行首匹配恒不命中 → 从未查询 digest。已改成按字段匹配 `" $n|"`。
+- `docker.1panel.live` 现状：`/v2/<repo>/tags/list` 200，但 `manifests/latest` 与 `manifests/<digest>` 均 404（空响应）→ 只能读元数据、不能拉 manifest，等价于镜像站已失效。另一条证据：本机 `crane pull` 1panel 失败。
+- 镜像站普查（本机 crane，按 digest 拉 manifest + 完整 pull）：**可用** `dockerproxy.net`、`docker.xuanyuan.me`（均能完整拉 26MB 镜像）；**不可用** docker.nju.edu.cn / docker.m.daocloud.io / docker.1ms.run / docker.rainbond.cc / docker.hpcloud.cloud / docker.zhai.cm / registry.dockermirror.com / docker.chenby.cn / docker.imgdb.de / docker.1panel.top（EOF/401/404/429）。
+- ACR 个人版仍未开通：`crpi-gneawzwfclfrfgt2.ap-southeast-1.personal.cr.aliyuncs.com` 在公共 DNS 为 NXDOMAIN（旧 .env 里的 ACR 凭据对应实例已不存在）→ 无法走 ACR「长期正解」。
+- 在 cn-shanghai **首次**创建 sh-tokyo 用 xuanyuan 报 registry is not reachable（换 dockerproxy.net 同样失败），**原参数重试即成功** → FC 的镜像可达性检查有瞬时/缓存波动；新建函数失败后重跑一次即可，不要立刻换镜像站。
+
+### 设计:一个函数只有一个出口
+
+- 根因：出口由函数 env `RELAY_EXIT_HOST` 写死，一个函数只能服务一条路由。旧模型默认「一条 RELAY_ENTRIES = 一个入口函数」，同地域第二条路由会错链（`sh>tokyo` 会复用 voynix-shanghai 实际走 hk）。
+- 新增 `fc/s.yaml` 的 `vars.relay_routes`（规范化路由 `entry_key>exit_key` → 函数资源键）:
+  `shanghai>hk→shanghai`、`shenzhen>sg→shenzhen`、`hangzhou>tokyo→hangzhou`、`shanghai>tokyo→sh-tokyo`。
+  历史函数零改动（sh/sz 继续复用）；同地域额外路由用独立函数，新资源 `voynix-sh-tokyo`（cn-shanghai，functionName `voynix-xray-sh-tokyo`）与 `voynix-shanghai` 并存。
+- 三个入口统一按表解析：`deploy-fc.sh`、CI workflow、`gen-client-config.sh`；RELAY_ENTRIES 中未登记的路由 → 部署报错 / 客户端跳过（防止错链）。
+- `hangzhou` 由直连节点改为中转承载函数（hz>tokyo）；承载函数不允许「无路由部署」（脚本拦截，避免 `direct.invalid` 占位注入）。
+- 客户端：承载函数**不再生成直连节点**（旧配置里冗余的 `Voynix-Shanghai`/`Voynix-Shenzhen` 消失）；中继节点名仍是 `入口-出口`，`Voynix-sh-hk` 与 `Voynix-sh-tokyo` 并存且语义不同。
+
+### 本地部署与实测
+
+- 本地 `.env` 原为 gRPC 时代旧格式（缺 FC_BEARER_TOKEN/DOCKERHUB_USERNAME），已重建为三节格式；UUID 取自已部署函数 env，FC_BEARER_TOKEN 取自本机 Verge profile 的 `Authorization: Bearer`（GetTrigger 不返回 tokenData）。
+- 海外 FC API endpoint 本机不可达：`dig` 返回 fake-ip（198.18.x），直连与走 7897 mixed-port 都是 TLS handshake 失败，`--resolve` 真实 IP 偶发 400 不稳定 → 脚本新增 `RELAY_EXIT_HOSTS`（部署）/ `NODE_HOSTS`（生成）显式覆盖，CI 无此问题。
+- 部署范围严格限定：本机 `deploy-fc.sh deploy hangzhou` / `deploy sh-tokyo`，未触碰 sg/hk/tokyo/shanghai/shenzhen。
+- 实测（客户端武汉电信）:
+  - hangzhou WS 握手 101；经 `Voynix-hz-tokyo` 出口 **47.245.28.201**（Tokyo / Alibaba），mihomo delay **152ms**
+  - sh-tokyo WS 握手 101；经 `Voynix-sh-tokyo` 出口 **47.74.7.201**（Tokyo / Alibaba），delay **131ms**
+  - 同批对照：`Voynix-sh-hk` 67ms、`Voynix-sz-sg` 113ms
+  - `mihomo -t` 校验生成配置通过；proxies = SG/HK/Tokyo + 4 条中继，无重名。
+
+### 遗留风险
+
+- 现有 shanghai/shenzhen 仍指向 `docker.1panel.live:latest`（更新不拉镜像所以线上正常）；下次 CI 会用新镜像站+digest 重新引用它们——拉取失败时 FC 保留旧版本、不影响运行，但 CI 会红；成功则顺手迁到可用镜像站。
+- GitHub repo 变量 `RELAY_ENTRIES` 当前仍是 `sh>hk;sz>sg;hz>tokyo`（未含 sh>tokyo）；本地 `.env` 已含 4 条。要让 CI 也维护 sh-tokyo，需补 `;sh>tokyo`。
+- 客户端本机 Verge profile 未替换；新生成文件 `client-config/clash-verge.yaml` 已含 4 条中继，确认后可覆盖 profile 并重启 Verge。

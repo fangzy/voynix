@@ -35,8 +35,10 @@ ENV_FILE="${REPO_DIR}/.env"
 }
 # 保存调用方 FC_NODES(.env 的 FC_NODES 是默认值;显式环境变量应优先)
 CALLER_FC_NODES="${FC_NODES:-}"
+CALLER_RELAY_ENTRIES="${RELAY_ENTRIES:-}"
 . "$ENV_FILE"
 [ -z "$CALLER_FC_NODES" ] || FC_NODES="$CALLER_FC_NODES"
+[ -z "$CALLER_RELAY_ENTRIES" ] || RELAY_ENTRIES="$CALLER_RELAY_ENTRIES"
 
 UUID="${UUID:-}"
 FC_BEARER_TOKEN="${FC_BEARER_TOKEN:-}"
@@ -68,6 +70,24 @@ resolve_node_key() {
     *)  echo "$1" ;;
   esac
 }
+# 中转路由 → 承载函数资源键(fc/s.yaml vars.relay_routes)
+# 一个 FC 函数的出口由 RELAY_EXIT_HOST 固定:sh>hk 复用 voynix-shanghai,sh>tokyo 必须用独立函数 voynix-sh-tokyo
+resolve_relay_func() {
+  python3 -c "
+import yaml, sys
+d = yaml.safe_load(open('$FC_DIR/s.yaml'))
+print(((d.get('vars') or {}).get('relay_routes') or {}).get(sys.argv[1], ''))
+" "$1" 2>/dev/null
+}
+# 全部中转承载函数键(用于拦截「按中转配置却未声明路由」的部署,避免注入 direct.invalid 占位)
+list_relay_funcs() {
+  python3 -c "
+import yaml
+d = yaml.safe_load(open('$FC_DIR/s.yaml'))
+vals = list(((d.get('vars') or {}).get('relay_routes') or {}).values())
+print(' '.join(dict.fromkeys(vals)))
+" 2>/dev/null
+}
 export RELAY_ENTRIES="${RELAY_ENTRIES:-}"
 if [ -n "$RELAY_ENTRIES" ]; then
   # 定位 aliyun CLI(GetTrigger 查询出口域名所需;RELAY_ENTRIES 为空则用不到)
@@ -82,6 +102,10 @@ fi
 EXIT_HOST_CACHE=""
 fetch_exit_host() {
   local key="$1" host meta region fn url
+  # 显式覆盖优先(格式: key=host;key2=host2):本地 FC API 不可达(如海外 endpoint 被
+  # fake-ip/TLS 拦截)或离线部署时用,值取自客户端现有配置或 FC 控制台
+  host=$(echo "${RELAY_EXIT_HOSTS:-}" | tr ';' ' ' | tr ' ' '\n' | grep "^$key=" | head -1 | cut -d= -f2-)
+  [ -n "$host" ] && { echo "$host"; return 0; }
   host=$(echo "$EXIT_HOST_CACHE" | grep "^$key|" | head -1 | cut -d'|' -f2)
   [ -n "$host" ] && { echo "$host"; return 0; }
   meta=$(python3 -c "
@@ -109,19 +133,21 @@ except Exception:
 $key|$host"
   echo "$host"
 }
-# 解析 RELAY_ENTRIES → "key|exit_host" 映射(key 为解析后的真实节点 key;出口域名自动查询)
+# 解析 RELAY_ENTRIES → "承载函数键|出口域名|路由" 映射(出口域名自动查询)
+# 承载函数由 fc/s.yaml vars.relay_routes 决定:同地域不同出口 = 不同函数,避免多条路由共用同一出口
 RELAY_EXIT_MAP=""
+ALL_RELAY_FUNCS="$(list_relay_funcs)"
 if [ -n "$RELAY_ENTRIES" ]; then
   for entry in $(echo "$RELAY_ENTRIES" | tr ';' ' '); do
     entry_key=$(resolve_node_key "$(echo "$entry" | cut -d'>' -f1)")
     exit_key=$(resolve_node_key "$(echo "$entry" | cut -s -d'>' -f2)")
-    exit_host=""
-    if [ -n "$entry_key" ] && [ -n "$exit_key" ]; then
-      exit_host=$(fetch_exit_host "$exit_key") || exit_host=""
-      [ -n "$exit_host" ] || fail "RELAY_ENTRIES 中 $entry_key 的出口节点 $exit_key 未部署或无 URL(无法建立中转链路,先部署出口节点)"
-    fi
-    [ -n "$entry_key" ] && [ -n "$exit_host" ] && RELAY_EXIT_MAP="$RELAY_EXIT_MAP
-$entry_key|$exit_host"
+    [ -n "$entry_key" ] && [ -n "$exit_key" ] || fail "RELAY_ENTRIES 格式错误: '$entry'(应为 入口短码>出口短码,如 sh>hk)"
+    func_key=$(resolve_relay_func "${entry_key}>${exit_key}")
+    [ -n "$func_key" ] || fail "中转路由 ${entry_key}>${exit_key} 未在 fc/s.yaml vars.relay_routes 登记承载函数(同地域多出口须独立函数)"
+    exit_host=$(fetch_exit_host "$exit_key") || exit_host=""
+    [ -n "$exit_host" ] || fail "RELAY_ENTRIES 中 ${entry_key}>${exit_key} 的出口节点 $exit_key 未部署或无 URL(无法建立中转链路,先部署出口节点)"
+    RELAY_EXIT_MAP="$RELAY_EXIT_MAP
+$func_key|$exit_host|${entry_key}>${exit_key}"
   done
 fi
 # s.yaml 的 ${env(RELAY_EXIT_HOST)} 需要此变量(每个入口节点部署前会覆写为对应出口)
@@ -131,7 +157,7 @@ export RELAY_EXIT_PORT="${RELAY_EXIT_PORT:-443}"
 export RELAY_EXIT_TLS="${RELAY_EXIT_TLS:-true}"
 # CN 地域镜像:docker.io 直连不可达,走加速镜像 + digest 固定
 # digest 由脚本查询 Docker Hub 自动构造(无需 .env 配置 RELAY_IMAGE;镜像站前缀可 RELAY_IMAGE_MIRROR 覆盖)
-RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-docker.1panel.live}"
+RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-docker.xuanyuan.me}"
 RELAY_IMAGE=""
 # 查询 Docker Hub 上 <user>/<image>:latest 的最新 digest,构造 CN 加速镜像地址(惰性调用,仅部署 CN 中转入口时执行)
 query_relay_image() {
@@ -183,7 +209,7 @@ fi
 # ---------- 确定部署节点 ----------
 # 优先级:命令行参数 > FC_NODES 环境变量 > 全部节点(both)
 # FC_NODES 与 CI/gen-client-config.sh 语义一致:逗号分隔节点键;空/纯空白 → 显式报错
-VALID_KEYS="sg hk tokyo frankfurt va sv hangzhou shanghai beijing zhangjiakou huhehaote shenzhen"
+VALID_KEYS="sg hk tokyo frankfurt va sv hangzhou shanghai beijing zhangjiakou huhehaote shenzhen sh-tokyo"
 
 if [ -n "$TARGET" ]; then
   NODES="$TARGET"
@@ -194,13 +220,13 @@ else
   NODES="both"
 fi
 
-# 部署集合 = FC_NODES ∪ RELAY_ENTRIES 声明的中转入口(声明即部署;显式单节点 TARGET 除外,保持精确部署)
+# 部署集合 = FC_NODES ∪ RELAY_ENTRIES 声明的中转承载函数(声明即部署;显式单节点 TARGET 除外,保持精确部署)
 if [ "$NODES" != "both" ] && [ -z "$TARGET" ] && [ -n "$RELAY_EXIT_MAP" ]; then
   for line in $RELAY_EXIT_MAP; do
-    entry_key=$(echo "$line" | cut -d'|' -f1)
+    func_key=$(echo "$line" | cut -d'|' -f1)
     case " $NODES " in
-      *" $entry_key "*) ;;
-      *) NODES="$NODES $entry_key"; echo "[deploy-fc] 中转入口 $entry_key 自动加入部署范围(RELAY_ENTRIES 声明)";;
+      *" $func_key "*) ;;
+      *) NODES="$NODES $func_key"; echo "[deploy-fc] 中转承载函数 $func_key 自动加入部署范围(RELAY_ENTRIES 声明)";;
     esac
   done
 fi
@@ -214,15 +240,15 @@ if [ "$NODES" != "both" ]; then
   done
 fi
 
-# 校验:RELAY_ENTRIES 声明的中转入口必须在部署范围内且已提供出口/加速镜像
+# 校验:RELAY_ENTRIES 声明的路由必须在部署范围内且已提供出口/加速镜像
 # (CN 地域 FC 无法直连 docker.io,镜像走加速镜像 + digest 固定,见 .env deploy 节)
 if [ -n "$RELAY_EXIT_MAP" ]; then
   for line in $RELAY_EXIT_MAP; do
-    entry_key=$(echo "$line" | cut -d'|' -f1)
+    func_key=$(echo "$line" | cut -d'|' -f1)
     exit_host=$(echo "$line" | cut -d'|' -f2)
     case " $NODES " in
-      *" $entry_key "*|*" both "*)
-        [ -n "$exit_host" ] || fail "RELAY_ENTRIES 中 $entry_key 缺少出口域名(格式: 入口>出口,如 shanghai>hk)"
+      *" $func_key "*|*" both "*)
+        [ -n "$exit_host" ] || fail "RELAY_ENTRIES 中 $func_key 缺少出口域名(检查路由声明)"
         query_relay_image   # 自动查询 Docker Hub digest 构造 CN 加速镜像(无需 .env 配置 RELAY_IMAGE)
         ;;
     esac
@@ -237,10 +263,15 @@ export RELAY_IMAGE
 # ---------- 部署 FC ----------
 cd "$FC_DIR"
 if [ "$NODES" = "both" ]; then
-  echo "[deploy-fc] 部署 全部节点(6 海外 + 6 国内)..."
-  # 逐个部署而非 s deploy -y:每个中转入口需在部署前注入自己的 RELAY_EXIT_HOST(RELAY_ENTRIES 解析)
+  echo "[deploy-fc] 部署 全部节点(6 海外 + 6 国内 + 中转专用函数)..."
+  # 逐个部署而非 s deploy -y:每个中转承载函数需在部署前注入自己的 RELAY_EXIT_HOST(RELAY_ENTRIES 解析)
   for key in $VALID_KEYS; do
     relay_exit=$(echo "$RELAY_EXIT_MAP" | grep "^$key|" | head -1 | cut -d'|' -f2)
+    if [ -z "$relay_exit" ] && echo " $ALL_RELAY_FUNCS " | grep -q " $key "; then
+      # 中转配置 + direct.invalid 占位会生成指向无效出口的 relay,故跳过(保持线上旧版本)
+      echo "[deploy-fc]   $key: 跳过(中转承载函数,但 RELAY_ENTRIES 未声明其路由)"
+      continue
+    fi
     if [ -n "$relay_exit" ]; then
       export RELAY_EXIT_HOST="$relay_exit"
       # fcapp.run 域名含随机实例 id,日志不打印(尤其 CI),防暴露节点被定向攻击
@@ -252,6 +283,9 @@ if [ "$NODES" = "both" ]; then
 else
   for key in $NODES; do
     relay_exit=$(echo "$RELAY_EXIT_MAP" | grep "^$key|" | head -1 | cut -d'|' -f2)
+    if [ -z "$relay_exit" ] && echo " $ALL_RELAY_FUNCS " | grep -q " $key "; then
+      fail "$key 是中转承载函数,但 RELAY_ENTRIES 未声明其路由(否则会注入 direct.invalid 占位;请在 RELAY_ENTRIES 声明 入口>出口)"
+    fi
     if [ -n "$relay_exit" ]; then
       export RELAY_EXIT_HOST="$relay_exit"
       # fcapp.run 域名含随机实例 id,日志不打印(尤其 CI),防暴露节点被定向攻击

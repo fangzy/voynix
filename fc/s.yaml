@@ -44,6 +44,17 @@ vars:
   region_huhehaote: cn-huhehaote
   region_shenzhen: cn-shenzhen
 
+  # 中转路由 → 承载函数资源键(relay route → FC function)
+  # 约束:一个 FC 函数的出口由 RELAY_EXIT_HOST 固定,同地域多条路由必须各自独立函数。
+  #   历史函数:sh>hk 复用 voynix-shanghai、sz>sg 复用 voynix-shenzhen(零改动)
+  #   同地域额外路由:使用独立函数,如 sh>tokyo → voynix-sh-tokyo(cn-shanghai)
+  # 部署/客户端脚本按此表解析函数键;RELAY_ENTRIES 中未登记的路由会直接报错(防止误用同函数导致出口错链)
+  relay_routes:
+    "shanghai>hk": shanghai
+    "shenzhen>sg": shenzhen
+    "hangzhou>tokyo": hangzhou
+    "shanghai>tokyo": sh-tokyo
+
 # 公共 props(YAML 锚点,各节点通过 props: <<: 深层合并,仅覆盖地域/函数名/描述)
 x-node: &node-base
   runtime: custom-container
@@ -136,7 +147,20 @@ resources:
       <<: *node-base
       region: ${vars.region_hangzhou}
       functionName: ${env(IMAGE_NAME)}-hangzhou
-      description: 'Voynix Xray proxy (Hangzhou) - Docker Hub public image'
+      description: 'Voynix Xray relay entry (Hangzhou → Tokyo exit) - Docker Hub public image'
+      # 中转入口节点(hz>tokyo):outbound 链到东京出口;env 整块覆盖(锚点浅合并)
+      # 注意:FC 保留 FC_ 前缀环境变量名,容器内 token 变量须叫 RELAY_BEARER_TOKEN
+      environmentVariables:
+        UUID: ${env(UUID)}
+        WS_PATH: ${env(WS_PATH)}
+        RELAY_BEARER_TOKEN: ${env(FC_BEARER_TOKEN)}
+        RELAY_EXIT_HOST: ${env(RELAY_EXIT_HOST)}
+        RELAY_EXIT_PORT: ${env(RELAY_EXIT_PORT)}
+        RELAY_EXIT_TLS: ${env(RELAY_EXIT_TLS)}
+      # CN 地域 FC 无法直连 Docker Hub,走公共加速镜像 + digest 固定(由部署脚本自动查询注入)
+      customContainerConfig:
+        image: '${env(RELAY_IMAGE)}'
+        port: 8089
 
   voynix-shanghai:
     component: fc3
@@ -206,6 +230,26 @@ resources:
       # CN 地域 FC 无法直连 Docker Hub("registry is not reachable"),走公共加速镜像 + digest 固定
       # (digest 与 Docker Hub 官方一致,防篡改;FC 仅在函数创建/更新时拉取,之后用内部缓存,不依赖镜像站日常可用)
       # RELAY_IMAGE 在 .env deploy 节维护;开通 ACR 个人版后可换 registry.cn-shanghai.aliyuncs.com
+      customContainerConfig:
+        image: '${env(RELAY_IMAGE)}'
+        port: 8089
+
+  # 上海第二条中转路由(sh>tokyo):与 sh>hk 同地域但出口不同 → 独立函数,互不影响
+  # 客户端节点名 Voynix-sh-tokyo;路由登记见 vars.relay_routes
+  voynix-sh-tokyo:
+    component: fc3
+    props:
+      <<: *node-base
+      region: ${vars.region_shanghai}
+      functionName: ${env(IMAGE_NAME)}-sh-tokyo
+      description: 'Voynix Xray relay entry (Shanghai → Tokyo exit) - Docker Hub public image'
+      environmentVariables:
+        UUID: ${env(UUID)}
+        WS_PATH: ${env(WS_PATH)}
+        RELAY_BEARER_TOKEN: ${env(FC_BEARER_TOKEN)}
+        RELAY_EXIT_HOST: ${env(RELAY_EXIT_HOST)}
+        RELAY_EXIT_PORT: ${env(RELAY_EXIT_PORT)}
+        RELAY_EXIT_TLS: ${env(RELAY_EXIT_TLS)}
       customContainerConfig:
         image: '${env(RELAY_IMAGE)}'
         port: 8089

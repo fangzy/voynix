@@ -84,7 +84,7 @@ jobs:
           # 逐个校验节点键(逗号分隔)
           for n in $(echo "$FC_NODES" | tr ',' ' '); do
             case "$n" in
-              sg|hk|tokyo|frankfurt|va|sv|hangzhou|shanghai|beijing|zhangjiakou|huhehaote|shenzhen) ;;
+              sg|hk|tokyo|frankfurt|va|sv|hangzhou|shanghai|beijing|zhangjiakou|huhehaote|shenzhen|sh-tokyo) ;;
               *) echo "❌ 未知节点: '$n'(FC_NODES 含无效节点键)"; exit 1 ;;
             esac
           done
@@ -192,9 +192,23 @@ jobs:
               *)  echo "$1" ;;
             esac
           }
+          # 中转路由 → 承载函数(fc/s.yaml vars.relay_routes;一个函数只能有一个固定出口)
+          resolve_relay_func() {
+            python3 -c "
+          import yaml, sys
+          d = yaml.safe_load(open('fc/s.yaml'))
+          print(((d.get('vars') or {}).get('relay_routes') or {}).get(sys.argv[1], ''))
+          " "$1"
+          }
+          ALL_RELAY_FUNCS=$(python3 -c "
+          import yaml
+          d = yaml.safe_load(open('fc/s.yaml'))
+          vals = list(((d.get('vars') or {}).get('relay_routes') or {}).values())
+          print(' '.join(dict.fromkeys(vals)))
+          ")
           # s 对 s.yaml 全文件做 ${env()} 解析且空值报错("not found"):直连节点也须非空占位(中转入口出口/镜像 digest 随后覆写)
           export RELAY_EXIT_HOST="${RELAY_EXIT_HOST:-direct.invalid}"
-          RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-docker.1panel.live}"
+          RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-docker.xuanyuan.me}"
           export RELAY_IMAGE="${RELAY_IMAGE_MIRROR}/${DOCKERHUB_USERNAME}/${IMAGE_NAME}:latest"
           # GitHub Variable 若从 .env 复制会带上引号(如 "sh>hk;sz>sg"),先剥掉再解析
           RELAY_ENTRIES="$(echo "$RELAY_ENTRIES" | tr -d '"')"
@@ -204,11 +218,14 @@ jobs:
               ek=$(resolve_node_key "$(echo "$entry" | cut -d'>' -f1)")
               ex=$(resolve_node_key "$(echo "$entry" | cut -s -d'>' -f2)")
               [ -n "$ek" ] && [ -n "$ex" ] || { echo "❌ RELAY_ENTRIES 格式错误: '$entry'(应为 入口短码>出口短码,如 sh>hk)"; exit 1; }
+              fk=$(resolve_relay_func "${ek}>${ex}")
+              [ -n "$fk" ] || { echo "❌ 中转路由 ${ek}>${ex} 未在 fc/s.yaml vars.relay_routes 登记承载函数(同地域多出口须独立函数)"; exit 1; }
+              # 出口节点元信息(承载函数本身只需存在,出口必须有 URL)
               meta=$(python3 -c "
           import yaml, sys
           d = yaml.safe_load(open('fc/s.yaml'))
-          if not d['resources'].get('voynix-$ek'):
-              print(f'ERROR: 中转入口 $ek 不在 fc/s.yaml(检查 RELAY_ENTRIES 入口拼写/别名)', file=sys.stderr)
+          if not d['resources'].get('voynix-$fk'):
+              print(f'ERROR: 中转承载函数 voynix-$fk 不在 fc/s.yaml(检查 relay_routes 映射)', file=sys.stderr)
               sys.exit(1)
           res = d['resources'].get('voynix-$ex')
           if not res:
@@ -229,20 +246,21 @@ jobs:
               pass
           ")
               [ -n "$url" ] || { echo "❌ 出口节点 $ex($fn @ $region)未部署或无 URL,请先部署出口节点"; exit 1; }
-              relay_map="$relay_map $ek|$(echo "$url" | sed 's|https://||; s|/$||')"
+              relay_map="$relay_map $fk|$(echo "$url" | sed 's|https://||; s|/$||')"
             done
           fi
-          # 部署集合 = FC_NODES ∪ RELAY_ENTRIES 声明的中转入口(声明即部署;否则入口声明了却不在 FC_NODES 就不会被部署)
+          # 部署集合 = FC_NODES ∪ RELAY_ENTRIES 声明的中转承载函数(声明即部署;否则入口声明了却不在 FC_NODES 就不会被部署)
           DEPLOY_NODES=$(echo "$FC_NODES" | tr ',' ' ')
-          for ek in $(echo "$relay_map" | tr ' ' '\n' | cut -d'|' -f1); do
+          for fk in $(echo "$relay_map" | tr ' ' '\n' | cut -d'|' -f1); do
             case " $DEPLOY_NODES " in
-              *" $ek "*) ;;
-              *) DEPLOY_NODES="$DEPLOY_NODES $ek"; echo "🔗 中转入口 $ek 自动加入部署范围(RELAY_ENTRIES 声明)";;
+              *" $fk "*) ;;
+              *) DEPLOY_NODES="$DEPLOY_NODES $fk"; echo "🔗 中转承载函数 $fk 自动加入部署范围(RELAY_ENTRIES 声明)";;
             esac
           done
           need_image=""
           for n in $DEPLOY_NODES; do
-            echo "$relay_map" | grep -q "^$n|" && need_image=1
+            # relay_map 以空格分隔(非换行),按字段匹配而不是行首匹配
+            echo " $relay_map " | grep -q " $n|" && need_image=1
           done
           if [ -n "$need_image" ]; then
             digest=$(curl -s --max-time 30 "https://hub.docker.com/v2/repositories/${DOCKERHUB_USERNAME}/${IMAGE_NAME}/tags/latest" \
@@ -257,6 +275,10 @@ jobs:
           cd fc
           for n in $DEPLOY_NODES; do
             relay_exit=$(echo "$relay_map" | tr ' ' '\n' | grep "^$n|" | head -1 | cut -d'|' -f2)
+            if [ -z "$relay_exit" ] && echo " $ALL_RELAY_FUNCS " | grep -q " $n "; then
+              echo "❌ $n 是中转承载函数,但 RELAY_ENTRIES 未声明其路由(会注入 direct.invalid 占位)"
+              exit 1
+            fi
             if [ -n "$relay_exit" ]; then
               export RELAY_EXIT_HOST="$relay_exit"
               # fcapp.run 域名含随机实例 id,进公开 CI 日志会暴露节点供定向攻击 → 打码,日志不显示
