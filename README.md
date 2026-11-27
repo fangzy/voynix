@@ -201,7 +201,7 @@ git push origin main   # 或推送 docker-image/**、fc/** 相关改动
 
 注意事项:
 - 各节点 FC 均使用 Docker Hub 公共镜像拉取(`docker.io/<user>/voynix-xray`),仓库必须设为 **Public**(镜像内不含 UUID 等机密,运行时经环境变量注入)
-- **CN 地域(如 shanghai/shenzhen)FC 无法直连 docker.io**(报 "registry is not reachable"):中转入口节点镜像走公共加速站(`RELAY_IMAGE_MIRROR` 可换,默认 docker.xuanyuan.me;1panel 已不再提供 manifest),digest 由 deploy-fc.sh 部署时自动查询 Docker Hub(FC 仅在函数创建/更新时拉取镜像,日常冷启动用内部缓存,不依赖镜像站可用性);新函数首次创建可能因镜像站可达性报一次错,重试即可
+- **CN 地域(如 shanghai/shenzhen)FC 无法直连 docker.io**(报 "registry is not reachable"):中转入口节点镜像走公共加速站(`RELAY_IMAGE_MIRROR` 可换,默认 dockerproxy.net;1panel 已失效、xuanyuan 免费额度已用尽)。历史函数 shanghai/shenzhen 通过 `RELAY_IMAGE_LEGACY` 保持原有 1panel:latest 引用不变(引用不变时 FC 直接用缓存,换引用会触发失效镜像拉取),digest 由 deploy-fc.sh 部署时自动查询 Docker Hub(FC 仅在函数创建/更新时拉取镜像,日常冷启动用内部缓存,不依赖镜像站可用性);新函数首次创建可能因镜像站可达性报一次错,重试即可
 - 国内地域节点已定义于 `fc/s.yaml`,但**代理服务部署国内节点有合规风险,请自行评估**;部分国内地域需向阿里云单独申请开通
 
 ## 客户端配置生成(gen-client-config.sh)

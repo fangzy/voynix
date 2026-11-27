@@ -188,8 +188,16 @@ gen-client-config.sh 组生成逻辑重构：去掉全量 Auto 与场景 LB 组�
   - 同批对照：`Voynix-sh-hk` 67ms、`Voynix-sz-sg` 113ms
   - `mihomo -t` 校验生成配置通过；proxies = SG/HK/Tokyo + 4 条中继，无重名。
 
+### CI 复跑与镜像站二次踩坑（2026-11-27 下午）
+
+- 首次 CI 复跑（run 45953881735）：build 20s 成功；deploy 在 **shanghai** 报 `request to registry is unauthorized`——因为镜像引用从 `1panel:latest` 换成 `xuanyuan@sha256` **触发了真实拉取**，而 xuanyuan 免费额度已用尽（`/token/auth.doc` 返回 `TOOMANYREQUESTS`，要求开通专业版）。
+- 关键结论：**镜像引用不变时 FC 用内部缓存、不真正拉取**（所以 03:49 那次 sh/sz 更新 1panel:latest 成功）；**引用一变就必拉**。因此"把全部中转函数统一切到新镜像站"不可行，除非镜像站完全可靠。
+- `dockerproxy.net` 实测可从 **cn-hangzhou 与 cn-shanghai** FC 成功拉取（`dockerproxy.net/<user>/voynix-xray@sha256:f4b9...`），已设为默认 `RELAY_IMAGE_MIRROR`；hangzhou / sh-tokyo 两台已本地切到该引用。
+- 历史函数 shanghai/shenzhen 改用独立变量 `RELAY_IMAGE_LEGACY`（`docker.1panel.live/<user>/voynix-xray:latest`）保持引用不变 → CI 对 sh-hk/sz-sg 零改动、零拉取。
+- 遗留：sh/sz 的镜像引用仍指向已失效的 1panel，任何未来需要换引用的变更（镜像更新等）都会触发真实拉取并失败，届时必须先解决镜像站或开通 ACR。
+
 ### 遗留风险
 
-- 现有 shanghai/shenzhen 仍指向 `docker.1panel.live:latest`（更新不拉镜像所以线上正常）；下次 CI 会用新镜像站+digest 重新引用它们——拉取失败时 FC 保留旧版本、不影响运行，但 CI 会红；成功则顺手迁到可用镜像站。
-- GitHub repo 变量 `RELAY_ENTRIES` 当前仍是 `sh>hk;sz>sg;hz>tokyo`（未含 sh>tokyo）；本地 `.env` 已含 4 条。要让 CI 也维护 sh-tokyo，需补 `;sh>tokyo`。
+- 现有 shanghai/shenzhen 的镜像引用仍是 `docker.1panel.live:latest`（引用不变时 FC 用缓存，线上正常）；已通过 `RELAY_IMAGE_LEGACY` 让 CI 不再改动它们；未来任何需要换引用的变更须先解决镜像站/ACR。
+- GitHub repo 变量 `RELAY_ENTRIES` 已更新为 `sh>hk;sz>sg;hz>tokyo;sh>tokyo`（2026-11-27）。
 - 客户端本机 Verge profile 未替换；新生成文件 `client-config/clash-verge.yaml` 已含 4 条中继，确认后可覆盖 profile 并重启 Verge。

@@ -168,7 +168,7 @@ resources:
       <<: *node-base
       region: ${vars.region_shanghai}
       functionName: ${env(IMAGE_NAME)}-shanghai
-      description: 'Voynix Xray relay entry (Shanghai → Tokyo exit) - Docker Hub public image'
+      description: 'Voynix Xray relay entry (Shanghai → Hong Kong exit) - Docker Hub public image'
       # 中转入口节点:整块覆盖 environmentVariables(锚点合并为浅合并),outbound 链到出口节点
       # RELAY_EXIT_HOST=出口节点 fcapp.run 域名(如 tokyo);未设置时 entrypoint 回退直连模式
       # 注意:FC 保留 FC_ 前缀环境变量名,容器内 token 变量须叫 RELAY_BEARER_TOKEN(值来自 FC_BEARER_TOKEN)
@@ -181,9 +181,11 @@ resources:
         RELAY_EXIT_TLS: ${env(RELAY_EXIT_TLS)}
       # CN 地域 FC 无法直连 Docker Hub("registry is not reachable"),走公共加速镜像 + digest 固定
       # (digest 与 Docker Hub 官方一致,防篡改;FC 仅在函数创建/更新时拉取,之后用内部缓存,不依赖镜像站日常可用)
-      # RELAY_IMAGE 在 .env deploy 节维护;开通 ACR 个人版后可换 registry.cn-shanghai.aliyuncs.com
+      # ⚠️ 历史函数(sh>hk)保持已部署的 1panel:latest 引用不变:该镜像站已不能拉新,
+      #    但引用不变时 FC 更新直接用缓存;换引用会触发真实拉取(1panel 已失效 → CI 失败)。
+      #    新函数(hz>tokyo / sh>tokyo)用 RELAY_IMAGE(当前可用镜像站 + digest)。ACR 开通后可统一迁移。
       customContainerConfig:
-        image: '${env(RELAY_IMAGE)}'
+        image: '${env(RELAY_IMAGE_LEGACY)}'
         port: 8089
 
   voynix-beijing:
@@ -229,9 +231,9 @@ resources:
         RELAY_EXIT_TLS: ${env(RELAY_EXIT_TLS)}
       # CN 地域 FC 无法直连 Docker Hub("registry is not reachable"),走公共加速镜像 + digest 固定
       # (digest 与 Docker Hub 官方一致,防篡改;FC 仅在函数创建/更新时拉取,之后用内部缓存,不依赖镜像站日常可用)
-      # RELAY_IMAGE 在 .env deploy 节维护;开通 ACR 个人版后可换 registry.cn-shanghai.aliyuncs.com
+      # ⚠️ 历史函数(sz>sg)保持已部署的 1panel:latest 引用不变(原因同 voynix-shanghai)
       customContainerConfig:
-        image: '${env(RELAY_IMAGE)}'
+        image: '${env(RELAY_IMAGE_LEGACY)}'
         port: 8089
 
   # 上海第二条中转路由(sh>tokyo):与 sh>hk 同地域但出口不同 → 独立函数,互不影响

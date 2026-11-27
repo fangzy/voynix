@@ -157,8 +157,12 @@ export RELAY_EXIT_PORT="${RELAY_EXIT_PORT:-443}"
 export RELAY_EXIT_TLS="${RELAY_EXIT_TLS:-true}"
 # CN 地域镜像:docker.io 直连不可达,走加速镜像 + digest 固定
 # digest 由脚本查询 Docker Hub 自动构造(无需 .env 配置 RELAY_IMAGE;镜像站前缀可 RELAY_IMAGE_MIRROR 覆盖)
-RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-docker.xuanyuan.me}"
+RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-dockerproxy.net}"
 RELAY_IMAGE=""
+# 历史中转函数(shanghai/shenzhen)保持部署时的 1panel:latest 引用不变:引用不变时 FC 更新直接用内部缓存,
+# 换引用会触发真实拉取(1panel 已不能提供 manifest → 部署失败)。新函数用 RELAY_IMAGE。
+RELAY_IMAGE_LEGACY="${RELAY_IMAGE_LEGACY:-docker.1panel.live/${DOCKERHUB_USERNAME}/${IMAGE_NAME}:latest}"
+export RELAY_IMAGE_LEGACY
 # 查询 Docker Hub 上 <user>/<image>:latest 的最新 digest,构造 CN 加速镜像地址(惰性调用,仅部署 CN 中转入口时执行)
 query_relay_image() {
   [ -n "$RELAY_IMAGE" ] && return 0

@@ -208,7 +208,9 @@ jobs:
           ")
           # s 对 s.yaml 全文件做 ${env()} 解析且空值报错("not found"):直连节点也须非空占位(中转入口出口/镜像 digest 随后覆写)
           export RELAY_EXIT_HOST="${RELAY_EXIT_HOST:-direct.invalid}"
-          RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-docker.xuanyuan.me}"
+          # 新中转函数(hz>tokyo / sh>tokyo)用可用镜像站 + digest;1panel 已失效,但 sh/sz 引用不变时走 FC 缓存
+          RELAY_IMAGE_MIRROR="${RELAY_IMAGE_MIRROR:-dockerproxy.net}"
+          export RELAY_IMAGE_LEGACY="docker.1panel.live/${DOCKERHUB_USERNAME}/${IMAGE_NAME}:latest"
           export RELAY_IMAGE="${RELAY_IMAGE_MIRROR}/${DOCKERHUB_USERNAME}/${IMAGE_NAME}:latest"
           # GitHub Variable 若从 .env 复制会带上引号(如 "sh>hk;sz>sg"),先剥掉再解析
           RELAY_ENTRIES="$(echo "$RELAY_ENTRIES" | tr -d '"')"

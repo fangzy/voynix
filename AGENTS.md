@@ -74,7 +74,7 @@ Xray-core Docker proxy service using VLESS + WebSocket + TLS,HTTP 触发器 Bear
 | `TFO` | No | `true` | inbound sockopt tcpFastOpen(生产 true;本地 Docker qemu 下需 `false`,见 docs/memory.md) |
 
 Deploy 节变量(镜像到 GitHub Secret 供 CI):
-`DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`, `ALIBABA_CLOUD_ACCOUNT_ID`, `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `FC_NODES`, `IMAGE_NAME`, `RELAY_ENTRIES`(中转路由,格式 `入口短码>出口短码`(如 sh>hk;hz>tokyo),出口 fcapp.run 域名部署时自动查询;一个 .env 同时部署多条中转链路), `RELAY_EXIT_PORT`(443), `RELAY_EXIT_TLS`(true);RELAY_IMAGE 无需配置(deploy-fc.sh 自动查询 Docker Hub digest 构造,镜像站前缀可 `RELAY_IMAGE_MIRROR` 覆盖,默认 docker.xuanyuan.me)。Client 节:`SCENE_NODES`(场景组);中继节点由 deploy 节 `RELAY_ENTRIES` 同源驱动。本地临时覆盖(不入 .env 示例):`NODE_HOSTS`(客户端生成)、`RELAY_EXIT_HOSTS`(部署)均格式 `key=host;key2=host2`,用于海外 FC API 被 fake-ip/TLS 拦截时跳过 GetTrigger。
+`DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`, `ALIBABA_CLOUD_ACCOUNT_ID`, `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, `FC_NODES`, `IMAGE_NAME`, `RELAY_ENTRIES`(中转路由,格式 `入口短码>出口短码`(如 sh>hk;hz>tokyo),出口 fcapp.run 域名部署时自动查询;一个 .env 同时部署多条中转链路), `RELAY_EXIT_PORT`(443), `RELAY_EXIT_TLS`(true);RELAY_IMAGE 无需配置(deploy-fc.sh 自动查询 Docker Hub digest 构造,镜像站前缀可 `RELAY_IMAGE_MIRROR` 覆盖,默认 dockerproxy.net;历史函数 shanghai/shenzhen 用 `RELAY_IMAGE_LEGACY` 保持原 1panel:latest 引用不变)。Client 节:`SCENE_NODES`(场景组);中继节点由 deploy 节 `RELAY_ENTRIES` 同源驱动。本地临时覆盖(不入 .env 示例):`NODE_HOSTS`(客户端生成)、`RELAY_EXIT_HOSTS`(部署)均格式 `key=host;key2=host2`,用于海外 FC API 被 fake-ip/TLS 拦截时跳过 GetTrigger。
 
 ### Relay Mode(中转模式)
 
@@ -234,7 +234,7 @@ Note: CN nodes (cn-*) are deployed per user request; proxy on CN regions carries
 - FC function spec: 0.05 vCPU / 128MB / `instanceConcurrency` 30 / `minInstances` 0 / `reservedConcurrency` 15.
 - Never verify FC nodes with plain `curl` without token (Bearer 鉴权下无 token → 403);裸 WS 握手带 token 验证:对 token + Upgrade 头 → 101(路径不匹配/旧实例 → 404)
 - 镜像内不含机密(UUID/token 运行时 env 注入,Docker Hub 公共镜像共享);ACR 已弃用、地域支持排除史与 CI 部署细节见 `docs/memory.md`(2026-08/09-01 节),FC_NODES/部署语义见上 NODES 段
-- CN 地域 FC 拉不到 docker.io,中转承载函数镜像走公共加速站 + Docker Hub digest 固定:默认 `RELAY_IMAGE_MIRROR=docker.xuanyuan.me`(1panel 已不再提供 manifest;dockerproxy.net 可作备选);新函数首次创建可能报 "registry is not reachable",重试即可(FC 镜像缓存/镜像站可达性有波动)
+- CN 地域 FC 拉不到 docker.io,中转承载函数镜像走公共加速站 + Docker Hub digest 固定:新函数默认 `RELAY_IMAGE_MIRROR=dockerproxy.net`(1panel 已失效、xuanyuan 免费额度用尽转收费);**历史函数 shanghai/shenzhen 固定用 `RELAY_IMAGE_LEGACY`(1panel:latest)保持引用不变**,引用不变时 FC 用内部缓存、不会触发失效镜像拉取;新函数首次创建可能报 "registry is not reachable"(瞬时),重试即可
 - 海外 FC API endpoint(fcv3.*.aliyuncs.com)在本机易被 fake-ip/TLS 拦截:本地部署/生成可用 `RELAY_EXIT_HOSTS` / `NODE_HOSTS` 显式给域名(格式 `key=host;key2=host2`),CI 不受影响
 - No nginx. FC gateway terminates TLS; Xray inbound is plain WS (生产默认,无 TLS)
 - No test suite. Infrastructure project
